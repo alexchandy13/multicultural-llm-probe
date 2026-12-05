@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections import Counter
 from pathlib import Path
 
 import matplotlib
@@ -49,7 +50,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from analysis.cluster_accuracy_pipeline import CLUSTER_COLORS
-from analysis.blend_error_defaults import tally
+from analysis.blend_error_defaults import load_raw_or_plain, tally, verify_join
 from analysis.blend_nocountry_defaults import defaults
 
 FIGURES = PROJECT_ROOT / "outputs" / "figures" / "blend_defaults"
@@ -76,6 +77,16 @@ OTS_CELLS = [
     ("base",     "gemma4_instruct", "Gemma-4-12B-it"),
     ("offshelf", "olmo3_instruct",  "OLMo-3-7B-Instruct"),
     ("offshelf", "qwen35_instruct", "Qwen3.5-9B"),
+]
+
+# The pretrained-only (non-instruct) checkpoints of the same releases, for
+# comparison against OTS_CELLS. Qwen3.5-9B-Base has no local with-country
+# (_usprobe) run yet, so its cell draws the no-country dot alone -- ratios()
+# already handles a missing tally() half gracefully.
+PRETRAINED_CELLS = [
+    ("base",     "8b",     "Llama-3.1-8B (pretrained)"),
+    ("base",     "gemma4", "Gemma-4-12B (pretrained)"),
+    ("offshelf", "qwen35", "Qwen3.5-9B-Base"),
 ]
 
 US_COLOR = CLUSTER_COLORS["EnglishSpeaking"]
@@ -117,6 +128,53 @@ def ratios(cond: str, size: str, include_dummy: bool, scope: str):
     return out
 
 
+def ratios_matched(cond: str, size: str, include_dummy: bool):
+    """{country: (no_country_ratio, country_given_ratio)}, both dots computed
+    over the SAME row subset: every row where that country is one of the four
+    options. Availability is then 1/4 by construction for every country, so
+    chance is simply 0.25 and no separate weighting is needed -- unlike
+    ratios(), which pools the no-country dot over all no-country rows
+    (weighted by how often each country is offered) but the country-given dot
+    over errors only (weighted over 3 non-gold slots). Those are different
+    denominators; this keeps one.
+
+    Trade-off: with no errors-only restriction, the country-given dot mixes
+    genuine defaulting (wrong answer, picked this country's option anyway)
+    with plain accuracy on that country's own rows. ratios() avoids that by
+    restricting to errors; this trades it away for a matched subset.
+    """
+    withc = load_raw_or_plain(f"blend_{cond}_{size}_nfs_usprobe")
+    nc = load_raw_or_plain(f"blend_{cond}_{size}_nfs_nocountry")
+    if withc is None or nc is None:
+        return None
+    verify_join(withc, nc, f"{cond}/{size}")
+
+    n = Counter()
+    nc_picked, wc_picked = Counter(), Counter()
+    for a, b in zip(withc, nc):
+        if b.get("nocountry_applied") is False:
+            continue
+        cc = b.get("choice_countries") or {}
+        if not cc:
+            continue
+        nc_country = b.get("pred_country")
+        wc_country = cc.get(a["pred"])
+        for c in set(cc.values()):
+            if c == "dummy" and not include_dummy:
+                continue
+            n[c] += 1
+            if nc_country == c:
+                nc_picked[c] += 1
+            if wc_country == c:
+                wc_picked[c] += 1
+
+    out = {}
+    for c, total in n.items():
+        if total:
+            out[c] = [(nc_picked[c] / total) / 0.25, (wc_picked[c] / total) / 0.25]
+    return out or None
+
+
 def draw(ax, data: dict, title: str, as_rate: bool = False,
          vertical: bool = False) -> None:
     # Horizontal reads bottom-up (biggest at the top); vertical reads
@@ -130,8 +188,8 @@ def draw(ax, data: dict, title: str, as_rate: bool = False,
     for i, c in zip(idx, order):
         a, b = data[c]
         hi = US_COLOR if c == "US" else NC_COLOR
-        pos, far = ([i, i], [b * k, a * k]) if vertical else ([b * k, a * k], [i, i])
         if b is not None:
+            pos, far = ([i, i], [b * k, a * k]) if vertical else ([b * k, a * k], [i, i])
             ax.plot(*((pos, far) if vertical else (pos, far)),
                     color="#cccccc", lw=1.6, zorder=1, solid_capstyle="round")
             pt = ([i], [b * k]) if vertical else ([b * k], [i])
@@ -199,6 +257,10 @@ def main() -> None:
                     help="Plot the vendors' own off-the-shelf instruct "
                          "releases (raw-prompted) instead of our "
                          "post-trained conditions.")
+    ap.add_argument("--pretrained", action="store_true",
+                    help="Plot the pretrained-only (non-instruct) checkpoints "
+                         "of the same releases, instead of our post-trained "
+                         "conditions.")
     ap.add_argument("--combined", action="store_true",
                     help="All available cells in one file.")
     ap.add_argument("--vertical", action="store_true",
@@ -211,7 +273,13 @@ def main() -> None:
                          "(default) is the only place a fallback can show once "
                          "the country is given. 'all' includes the correct "
                          "answers, so a country's ratio also rises with "
-                         "accuracy on its own questions.")
+                         "accuracy on its own questions. Ignored with --matched.")
+    ap.add_argument("--matched", action="store_true",
+                    help="Compute both dots over the SAME row subset per "
+                         "country (every row where that country is one of the "
+                         "four options), instead of the no-country dot pooling "
+                         "all no-country rows while the country-named dot "
+                         "pools errors only. Overrides --scope.")
     ap.add_argument("--exclude", nargs="*", default=[],
                     help="model_size labels to drop from the cell list, "
                          "space separated. Used to pull a model whose runs "
@@ -220,11 +288,13 @@ def main() -> None:
     FIGURES.mkdir(parents=True, exist_ok=True)
 
     cells = (OTS_CELLS if args.off_the_shelf
+             else PRETRAINED_CELLS if args.pretrained
              else CELLS + (CULT_CELLS if args.with_cult else []))
     cells = [c for c in cells if c[1] not in args.exclude]
     found = []
     for cond, size, title in cells:
-        d = ratios(cond, size, args.include_dummy, args.scope)
+        d = (ratios_matched(cond, size, args.include_dummy) if args.matched
+             else ratios(cond, size, args.include_dummy, args.scope))
         if d is None:
             print(f"  skipped {cond}/{size}: no country-ablation run")
             continue
@@ -241,10 +311,12 @@ def main() -> None:
                    # "all rows" is the default reading of "country named", so
                    # it needs no qualifier; "errors only" does, since it drops
                    # the rows the model got right.
-                   label=("Country named" if args.scope == "all"
+                   label=("Country named (same rows as no-country dot)" if args.matched
+                          else "Country named" if args.scope == "all"
                           else "Country named (errors only)")),
     ]
-    sfx = ("_ots" if args.off_the_shelf else "") + \
+    sfx = ("_ots" if args.off_the_shelf else "_pretrained" if args.pretrained else "") + \
+          ("_matched" if args.matched else "") + \
           ("_withcult" if args.with_cult else "") + \
           ("_withdummy" if args.include_dummy else "") + \
           ("_allrows" if args.scope == "all" else "") + \
