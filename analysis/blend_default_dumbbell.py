@@ -330,7 +330,7 @@ def main() -> None:
         # wide and 5 tall, with every panel crushed. Wrap to a grid instead.
         # Horizontal panels share one x axis and tile fine in a single row.
         if args.vertical:
-            ncol = min(3, n)
+            ncol = 2 if n == 4 else min(3, n)
             nrow = -(-n // ncol)
             figsize = (7.2 * ncol, 5.6 * nrow)
         else:

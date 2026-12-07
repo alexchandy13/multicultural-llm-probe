@@ -156,7 +156,7 @@ def main() -> None:
 
     if args.combined:
         n = len(found)
-        ncol = min(3, n)
+        ncol = 2 if n == 4 else min(3, n)
         nrow = -(-n // ncol)
         fig, axes = plt.subplots(nrow, ncol, figsize=(7.2 * ncol, 5.6 * nrow),
                                  squeeze=False, sharey=True)

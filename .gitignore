@@ -9,6 +9,7 @@ data/*
 models/
 checkpoints/
 outputs/
+paper/
 
 # CULNIG upstream clone — pulled separately
 culnig/_upstream/
