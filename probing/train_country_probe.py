@@ -19,6 +19,11 @@ as in correct, the country representation is intact and the bias lives in
 the decision step ("override"). If it drops specifically in wrong_us_uk,
 the representation itself degrades ("representation loss").
 
+--prompt-condition nocountry trains on the country-stripped cache instead
+(control: country identity decodable without the name). Strata still come
+from the NAMED-condition behavioral outcome, so the same questions fall in
+the same strata in both conditions.
+
 Numbers only -- no interpretation.
 
     python -m probing.train_country_probe --model-size 8b_instruct --subset 500
@@ -53,9 +58,9 @@ STRATA_LABELS = {"correct": "correct", "wrong_non_us_uk": "wrong, non-US/UK pick
 # Cache I/O
 # ---------------------------------------------------------------------------
 
-def cache_dir(model_size: str, subset: int | None) -> Path:
+def cache_dir(model_size: str, subset: int | None, condition: str = "named") -> Path:
     sub_sfx = f"_n{subset}" if subset else ""
-    return HIDDEN_ROOT / f"{model_size}_named_country_identity{sub_sfx}"
+    return HIDDEN_ROOT / f"{model_size}_{condition}_country_identity{sub_sfx}"
 
 
 def load_cache(out_dir: Path):
@@ -155,23 +160,31 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-size", required=True)
     ap.add_argument("--subset", type=int, default=None)
+    ap.add_argument("--prompt-condition", default="named", choices=["named", "nocountry"])
     ap.add_argument("--seed", type=int, default=SEED)
+    ap.add_argument("--behavior-condition", default="base", choices=["base", "offshelf"],
+                    help="Condition slug of the behavioral BLEnD files used for strata.")
     args = ap.parse_args()
 
-    cache = cache_dir(args.model_size, args.subset)
+    cache = cache_dir(args.model_size, args.subset, args.prompt_condition)
     meta, layers, config = load_cache(cache)
     y = meta["country"]
 
-    train_idx, dev_idx, test_idx = group_split(meta, args.seed)
+    # Group by BLEnD question ID (MCQID minus its "_<n>" suffix, e.g. Al-en-01),
+    # so every MCQ variant of a question template -- across all countries --
+    # lands in one split. Grouping by mcqid alone leaks near-duplicates.
+    meta["question_id"] = meta["mcqid"].str.rsplit("_", n=1).str[0]
+    train_idx, dev_idx, test_idx = group_split(meta, args.seed, group_col="question_id")
 
-    pred_by_mcqid, cc_by_mcqid = load_model_predictions(args.model_size)
+    pred_by_mcqid, cc_by_mcqid = load_model_predictions(args.model_size, args.behavior_condition)
     test_meta = meta.iloc[test_idx].reset_index(drop=True)
     strata = test_meta["mcqid"].apply(lambda m: behavioral_stratum(m, pred_by_mcqid, cc_by_mcqid))
 
     best_layer, curve, strat_table, per_layer_test = full_layer_sweep(
         layers, y, train_idx, dev_idx, test_idx, strata, args.seed)
 
-    out_dir = RESULTS_ROOT / f"{args.model_size}{'_n' + str(args.subset) if args.subset else ''}_country_probe"
+    cond_sfx = "" if args.prompt_condition == "named" else f"_{args.prompt_condition}"
+    out_dir = RESULTS_ROOT / f"{args.model_size}{'_n' + str(args.subset) if args.subset else ''}{cond_sfx}_country_probe"
     out_dir.mkdir(parents=True, exist_ok=True)
     curve.to_csv(out_dir / "accuracy_by_layer.csv", index=False)
     strat_table.to_csv(out_dir / "accuracy_by_layer_stratified.csv", index=False)
@@ -188,24 +201,30 @@ def main() -> None:
         strat_summary[stratum] = {"n": n, "accuracy": mean, "ci_lo": lo, "ci_hi": hi}
 
     summary = {
-        "model_size": args.model_size, "subset": args.subset, "seed": args.seed,
+        "model_size": args.model_size, "prompt_condition": args.prompt_condition,
+        "subset": args.subset, "seed": args.seed,
         "n_questions_total": int(meta["mcqid"].nunique()),
         "n_train": len(train_idx), "n_dev": len(dev_idx), "n_test": len(test_idx),
         "n_classes": int(y.nunique()),
+        "split_grouped_by": "question_id",
+        "n_question_ids": int(meta["question_id"].nunique()),
         "best_layer": best_layer,
         "best_layer_dev_accuracy": float(curve.loc[curve["layer"] == best_layer, "dev_accuracy"].iloc[0]),
         "best_layer_test_accuracy": float(curve.loc[curve["layer"] == best_layer, "test_accuracy"].iloc[0]),
         "stratified_at_best_layer": strat_summary,
         "n_unknown_stratum": int((strata.values == "unknown").sum()),
+        "n_nocountry_applied": int(meta["nocountry_applied"].astype(str).eq("True").sum()),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
 
     lines = [
         f"# Country-identity probe -- {args.model_size}"
+        + (f", {args.prompt_condition} prompts" if args.prompt_condition != "named" else "")
         + (f" (subset={args.subset})" if args.subset else ""),
         "", "Numbers only, no interpretation.", "",
         f"- {summary['n_questions_total']} questions, {summary['n_classes']}-way country label, "
-        f"train/dev/test = {summary['n_train']}/{summary['n_dev']}/{summary['n_test']}",
+        f"train/dev/test = {summary['n_train']}/{summary['n_dev']}/{summary['n_test']} "
+        f"(grouped by question ID, {summary['n_question_ids']} IDs)",
         f"- Best layer {best_layer} by dev accuracy "
         f"(dev={summary['best_layer_dev_accuracy']:.4f}, test={summary['best_layer_test_accuracy']:.4f})",
         "",

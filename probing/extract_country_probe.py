@@ -11,6 +11,10 @@ decision-time even when the model's named-condition answer is wrong and the
 wrong pick is US/UK-sourced ("override") -- versus decodability dropping
 specifically there ("representation loss").
 
+--prompt-condition nocountry caches the same base prompts with the country
+stripped from the question (probing.prompts nocountry condition), as a
+control: how much country identity is decodable without the name itself.
+
 Resumable, same memmap/progress.json scheme as extract.py.
 
     python -m probing.extract_country_probe --model-size 8b_instruct --subset 500
@@ -36,11 +40,11 @@ DEFAULT_OUT_ROOT = PROJECT_ROOT / "outputs" / "probing" / "hidden_states"
 DEFAULT_DATA_PATH = PROJECT_ROOT / "data" / "BLEnD"
 
 
-def build_rows(ds) -> list[dict]:
-    """One row per BLEnD question, named condition, base prompt only."""
+def build_rows(ds, condition: str = "named") -> list[dict]:
+    """One row per BLEnD question, base prompt only, in the given condition."""
     rows = []
     for ex in ds:
-        prompt, applied = build_base_prompt(ex, "named")
+        prompt, applied = build_base_prompt(ex, condition)
         rows.append({
             "mcqid": ex["MCQID"],
             "country": ex["country"],
@@ -57,6 +61,7 @@ def main() -> None:
     ap.add_argument("--model-size", required=True)
     ap.add_argument("--subset", type=int, default=None, metavar="N",
                     help="First N BLEnD rows (sorted by MCQID) instead of all of them.")
+    ap.add_argument("--prompt-condition", default="named", choices=["named", "nocountry"])
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--precision", default="matched_bf16", choices=["matched_bf16", "qlora_4bit"])
     ap.add_argument("--data-path", default=str(DEFAULT_DATA_PATH))
@@ -67,11 +72,11 @@ def main() -> None:
     if args.subset:
         ds = ds.select(range(min(args.subset, len(ds))))
 
-    rows = build_rows(ds)
+    rows = build_rows(ds, args.prompt_condition)
     n_total = len(rows)
 
     sub_sfx = f"_n{args.subset}" if args.subset else ""
-    out_dir = Path(args.out_root) / f"{args.model_size}_named_country_identity{sub_sfx}"
+    out_dir = Path(args.out_root) / f"{args.model_size}_{args.prompt_condition}_country_identity{sub_sfx}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     meta_path = out_dir / "meta.csv"
@@ -96,7 +101,7 @@ def main() -> None:
     n_layers, hidden_size = len(probe_hs), probe_hs[0].shape[-1]
 
     run_config = {
-        "model_size": args.model_size, "prompt_condition": "named_country_identity",
+        "model_size": args.model_size, "prompt_condition": f"{args.prompt_condition}_country_identity",
         "subset": args.subset, "batch_size": args.batch_size, "precision": args.precision,
         "n_total": n_total, "n_layers": n_layers, "hidden_size": hidden_size,
         "dtype": "float16",

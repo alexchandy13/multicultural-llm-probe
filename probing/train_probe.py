@@ -65,17 +65,23 @@ def cache_dir(model_size: str, prompt_condition: str, subset: int | None,
 # Splits
 # ---------------------------------------------------------------------------
 
-def group_split(meta: pd.DataFrame, seed: int = SEED):
-    """row indices for (train, dev, test), grouped by mcqid, ~70/15/15."""
+def group_split(meta: pd.DataFrame, seed: int = SEED, group_col: str = "mcqid"):
+    """row indices for (train, dev, test), grouped by `group_col`, ~70/15/15.
+
+    Default groups by mcqid. Note BLEnD has ~4.5 MCQ variants (different
+    option sets) per underlying question ID, so grouping by mcqid lets
+    near-duplicate prompts straddle train/test; pass a question-ID column to
+    keep every variant of a question in one split.
+    """
     gss1 = GroupShuffleSplit(n_splits=1, test_size=0.30, random_state=seed)
-    train_idx, rest_idx = next(gss1.split(meta, groups=meta["mcqid"]))
+    train_idx, rest_idx = next(gss1.split(meta, groups=meta[group_col]))
     rest = meta.iloc[rest_idx]
     gss2 = GroupShuffleSplit(n_splits=1, test_size=0.50, random_state=seed)
-    dev_rel, test_rel = next(gss2.split(rest, groups=rest["mcqid"]))
+    dev_rel, test_rel = next(gss2.split(rest, groups=rest[group_col]))
     dev_idx, test_idx = rest_idx[dev_rel], rest_idx[test_rel]
-    assert not (set(meta.iloc[train_idx]["mcqid"]) & set(meta.iloc[test_idx]["mcqid"]))
-    assert not (set(meta.iloc[train_idx]["mcqid"]) & set(meta.iloc[dev_idx]["mcqid"]))
-    assert not (set(meta.iloc[dev_idx]["mcqid"]) & set(meta.iloc[test_idx]["mcqid"]))
+    assert not (set(meta.iloc[train_idx][group_col]) & set(meta.iloc[test_idx][group_col]))
+    assert not (set(meta.iloc[train_idx][group_col]) & set(meta.iloc[dev_idx][group_col]))
+    assert not (set(meta.iloc[dev_idx][group_col]) & set(meta.iloc[test_idx][group_col]))
     return train_idx, dev_idx, test_idx
 
 
@@ -166,11 +172,14 @@ def grouped_accuracy_table(picks: pd.DataFrame, model_acc_by_mcqid: pd.Series,
 # Existing model predictions (for model-accuracy comparison + recovery rate)
 # ---------------------------------------------------------------------------
 
-def load_model_predictions(model_size: str):
+def load_model_predictions(model_size: str, condition: str = "base"):
     """{mcqid: {"pred", "gold", "country"}} from the named-country run, and
-    {mcqid: {letter: country}} choice_countries from the no-country run."""
-    named = json.loads((BEHAVIORAL_DIR / f"blend_base_{model_size}_nfs_usprobe_raw.json").read_text())
-    nocountry = json.loads((BEHAVIORAL_DIR / f"blend_base_{model_size}_nfs_nocountry_raw.json").read_text())
+    {mcqid: {letter: country}} choice_countries from the no-country run.
+
+    condition is the behavioral file's condition slug: "base" for the Llama
+    and Gemma runs, "offshelf" for later off-the-shelf models such as Qwen."""
+    named = json.loads((BEHAVIORAL_DIR / f"blend_{condition}_{model_size}_nfs_usprobe_raw.json").read_text())
+    nocountry = json.loads((BEHAVIORAL_DIR / f"blend_{condition}_{model_size}_nfs_nocountry_raw.json").read_text())
     pred_by_mcqid = {p["mcqid"]: p for p in named["predictions"]}
     cc_by_mcqid = {p["mcqid"]: p.get("choice_countries") for p in nocountry["predictions"]}
     for mcqid, cc in cc_by_mcqid.items():
